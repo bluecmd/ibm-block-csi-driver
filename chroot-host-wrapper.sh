@@ -43,11 +43,23 @@ if [ -z "${RESOLVED}" ]; then
             mount|umount|mkfs.*|fsck|fsck.*|resize2fs|xfs_growfs|blockdev|blkid|lsblk)
                 CSI_LIB="${DIR}/var/tmp/.csi-lib"
                 mkdir -p "${CSI_LIB}"
-                cp -f "${CONTAINER_BIN}" "${CSI_LIB}/${ME}"
-                # Copy the glibc dynamic linker and all shared libraries
-                cp -n /lib64/ld-linux-x86-64.so.2 "${CSI_LIB}/" 2>/dev/null
+                # Install each file atomically and only when it differs. The
+                # old `cp -f` rewrote the binary in place on EVERY call while
+                # concurrent calls had it mmapped through ld.so: they died
+                # with SIGBUS/SIGSEGV or "file too short" (2026-12-17
+                # incident, repro B: 694 of 1000 parallel blkid calls
+                # failed). A rename keeps running processes on the old inode.
+                install_atomic() {
+                    local src="$1" dst="${CSI_LIB}/$(basename "$1")"
+                    [ -f "${dst}" ] && [ "$(stat -c %s "${src}")" = "$(stat -c %s "${dst}")" ] \
+                        && [ "$(sha256sum < "${src}")" = "$(sha256sum < "${dst}")" ] && return 0
+                    cp "${src}" "${dst}.tmp.$$" && mv -f "${dst}.tmp.$$" "${dst}"
+                }
+                install_atomic "${CONTAINER_BIN}"
+                # The glibc dynamic linker and all shared libraries
+                install_atomic /lib64/ld-linux-x86-64.so.2
                 ldd "${CONTAINER_BIN}" 2>/dev/null | awk '/=>/ {print $3}' | while read -r lib; do
-                    [ -f "${lib}" ] && cp -n "${lib}" "${CSI_LIB}/"
+                    [ -f "${lib}" ] && install_atomic "${lib}"
                 done
                 exec chroot "${DIR}" "/var/tmp/.csi-lib/ld-linux-x86-64.so.2" \
                     --library-path "/var/tmp/.csi-lib" "/var/tmp/.csi-lib/${ME}" "${@:1}"
