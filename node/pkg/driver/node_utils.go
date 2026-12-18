@@ -97,7 +97,11 @@ type NodeUtilsInterface interface {
 	ExpandFilesystem(devicePath string, volumePath string, fsType string) error
 	ExpandMpathDevice(mpathDevice string) error
 	RescanPhysicalDevices(sysDevices []string) error
-	FormatDevice(devicePath string, fsType string)
+	FormatDevice(devicePath string, fsType string) error
+	RefreshDeviceCapacity(mpathBase string, sysDevices []string) error
+	VerifyDeviceCapacity(mpathBase string, sysDevices []string) error
+	DeviceIsBlank(devicePath string) (bool, error)
+	RemoveScsiDevicesByWwid(volumeUuid string) ([]string, error)
 	IsNotMountPoint(file string) (bool, error)
 	GetPodPath(filepath string) string
 	GetTopologyLabels(ctx context.Context, nodeName string) (map[string]string, error)
@@ -517,22 +521,155 @@ func (n NodeUtils) RescanPhysicalDevices(sysDevices []string) error {
 	return nil
 }
 
-func (n NodeUtils) FormatDevice(devicePath string, fsType string) {
+func (n NodeUtils) FormatDevice(devicePath string, fsType string) error {
 	var args []string
 	if fsType == "ext4" {
 		args = []string{"-m0", "-Enodiscard,lazy_itable_init=1,lazy_journal_init=1", devicePath}
 	} else if fsType == "xfs" {
 		args = []string{"-K", devicePath}
 	} else {
-		logger.Errorf("Could not format unsupported fsType: %v", fsType)
-		return
+		return fmt.Errorf("could not format unsupported fsType: %v", fsType)
 	}
 
 	logger.Debugf("Formatting the device with fs_type = {%v}", fsType)
 	_, err := n.Executer.ExecuteWithTimeout(mkfsTimeoutMilliseconds, "mkfs."+fsType, args)
 	if err != nil {
+		// Never swallow this: a failed mkfs used to fall through to
+		// mount-utils FormatAndMount, which re-ran mkfs WITH discard
+		// (2026-12-17 incident).
 		logger.Errorf("Failed to run mkfs, error: %v", err)
+		return fmt.Errorf("mkfs.%s %s failed: %v", fsType, devicePath, err)
 	}
+	return nil
+}
+
+// RefreshDeviceCapacity makes the kernel and multipathd re-read the size of
+// a SCSI multipath device before anything probes it. When the array reuses a
+// LUN number whose old sd devices were never removed, the new mapping only
+// raises a POWER ON OCCURRED unit attention, and Linux does not re-read the
+// capacity for that: the paths keep the old volume's size. Reads past the
+// real end then fail, blkid reports no filesystem, and the volume got
+// formatted (2026-12-17 incident). The per-path rescan is the same one
+// NodeExpandVolume uses; only `resize map` is run (no reconfigure).
+func (n NodeUtils) RefreshDeviceCapacity(mpathBase string, sysDevices []string) error {
+	if err := n.RescanPhysicalDevices(sysDevices); err != nil {
+		return err
+	}
+	args := []string{"resize", "map", mpathBase}
+	output, err := n.Executer.ExecuteWithTimeout(TimeOutMultipathdCmd, multipathdCmd, args)
+	if err != nil {
+		return fmt.Errorf("multipathd resize failed: %v\narguments: %v\nOutput: %s", err, args, string(output))
+	}
+	return nil
+}
+
+func readSysBlockSize(device string) (int64, error) {
+	raw, err := os.ReadFile(path.Join("/sys", "block", device, "size"))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+}
+
+// VerifyDeviceCapacity fails unless the multipath device and every path
+// report the same, non-zero size (in 512-byte sectors).
+func (n NodeUtils) VerifyDeviceCapacity(mpathBase string, sysDevices []string) error {
+	mpathSize, err := readSysBlockSize(mpathBase)
+	if err != nil {
+		return fmt.Errorf("could not read size of %s: %v", mpathBase, err)
+	}
+	if mpathSize <= 0 {
+		return fmt.Errorf("multipath device %s reports size %d", mpathBase, mpathSize)
+	}
+	for _, dev := range sysDevices {
+		size, err := readSysBlockSize(dev)
+		if err != nil {
+			return fmt.Errorf("could not read size of %s: %v", dev, err)
+		}
+		if size != mpathSize {
+			return fmt.Errorf("size mismatch: %s has %d sectors but path %s has %d (stale SCSI device?)",
+				mpathBase, mpathSize, dev, size)
+		}
+	}
+	logger.Debugf("VerifyDeviceCapacity: %s and paths %v all report %d sectors", mpathBase, sysDevices, mpathSize)
+	return nil
+}
+
+const blankCheckBytes = 1 << 20
+
+// DeviceIsBlank reports whether a device that blkid found no signature on is
+// safe to format: its first and last MiB must both read without error, and
+// the first MiB must be all zeros. A new array volume reads back zeros; a
+// used one has metadata there. An I/O error (e.g. reads past a stale size)
+// is returned as an error, never as "blank".
+func (n NodeUtils) DeviceIsBlank(devicePath string) (bool, error) {
+	f, err := os.Open(devicePath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return false, fmt.Errorf("could not get size of %s: %v", devicePath, err)
+	}
+	if size < 2*blankCheckBytes {
+		return false, fmt.Errorf("device %s is too small (%d bytes) to verify", devicePath, size)
+	}
+	buf := make([]byte, blankCheckBytes)
+	if _, err := f.ReadAt(buf, size-blankCheckBytes); err != nil {
+		return false, fmt.Errorf("could not read the last MiB of %s: %v", devicePath, err)
+	}
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		return false, fmt.Errorf("could not read the first MiB of %s: %v", devicePath, err)
+	}
+	for _, b := range buf {
+		if b != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// RemoveScsiDevicesByWwid deletes leftover SCSI devices of a volume whose
+// multipath map is already gone. Without this, NodeUnstageVolume returned
+// success, the controller unmapped the LUN, and the sd devices stayed behind
+// with the old size until the LUN number was reused. Devices that still have
+// holders are left alone.
+func (n NodeUtils) RemoveScsiDevicesByWwid(volumeUuid string) ([]string, error) {
+	want := "naa." + strings.ToLower(volumeUuid)
+	entries, err := os.ReadDir("/sys/block")
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	var errs []error
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "sd") {
+			continue
+		}
+		raw, err := os.ReadFile(path.Join("/sys", "block", name, "device", "wwid"))
+		if err != nil || strings.ToLower(strings.TrimSpace(string(raw))) != want {
+			continue
+		}
+		if holders, _ := os.ReadDir(path.Join("/sys", "block", name, "holders")); len(holders) > 0 {
+			logger.Warningf("RemoveScsiDevicesByWwid: %s matches %s but still has holders, not removing", name, want)
+			continue
+		}
+		f, err := n.Executer.OsOpenFile(path.Join("/sys", "block", name, "device", "delete"), os.O_APPEND|os.O_WRONLY, 0200)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		_, err = n.Executer.FileWriteString(f, "1")
+		f.Close()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed = append(removed, name)
+	}
+	return removed, errors.NewAggregate(errs)
 }
 
 func (n NodeUtils) IsNotMountPoint(file string) (bool, error) {

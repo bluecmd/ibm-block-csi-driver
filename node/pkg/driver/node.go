@@ -167,11 +167,7 @@ func (d *NodeService) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	}
 
 	volumeCap := req.GetVolumeCapability()
-	switch volumeCap.GetAccessType().(type) {
-	case *csi.VolumeCapability_Block:
-		logger.Debugf("NodeStageVolume Finished: multipath device [%s] is ready to be mounted by NodePublishVolume API", mpathDevice)
-		return &csi.NodeStageVolumeResponse{}, nil
-	}
+	_, isBlock := volumeCap.GetAccessType().(*csi.VolumeCapability_Block)
 	baseDevice := path.Base(mpathDevice)
 	sysDevices, err := d.NodeUtils.GetSysDevicesFromMpath(baseDevice)
 	if err != nil {
@@ -182,6 +178,42 @@ func (d *NodeService) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	if err != nil {
 		logger.Errorf("Error while trying to validate lun : {%v}", err.Error())
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	stagingPath := req.GetStagingTargetPath() // e.g in k8s /var/lib/kubelet/plugins/kubernetes.io/csi/pv/pvc-21967c74-b456-11e9-b93e-005056a45d5f/globalmount
+	if !isBlock {
+		// check if already mounted. Done before the capacity refresh so a
+		// kubelet restart re-staging every mounted volume touches nothing.
+		isMounted, err := d.isTargetMounted(d.NodeUtils.GetPodPath(stagingPath), true)
+		if err != nil {
+			logger.Debugf("Existing mount check failed {%v}", err.Error())
+			return nil, err
+		}
+		if isMounted { // idempotent case
+			return &csi.NodeStageVolumeResponse{}, nil
+		}
+	}
+
+	// A reused LUN number can leave the paths with the previous volume's
+	// size; refresh it and refuse to go on if the sizes still disagree.
+	nvmeType, err := d.NodeUtils.DevicesAreNvme(baseDevice)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if nvmeType == NotNVMe {
+		if err := d.NodeUtils.RefreshDeviceCapacity(baseDevice, sysDevices); err != nil {
+			logger.Errorf("Could not refresh the capacity of {%v}: %v", mpathDevice, err)
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := d.NodeUtils.VerifyDeviceCapacity(baseDevice, sysDevices); err != nil {
+			logger.Errorf("Refusing to stage {%v}: %v", mpathDevice, err)
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+	}
+
+	if isBlock {
+		logger.Debugf("NodeStageVolume Finished: multipath device [%s] is ready to be mounted by NodePublishVolume API", mpathDevice)
+		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
 	existingFormat, err := d.Mounter.GetDiskFormat(mpathDevice)
@@ -195,19 +227,6 @@ func (d *NodeService) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	if err != nil {
 		logger.Errorf("Error while resolving type of filesystem to mount : {%v}", err.Error())
 		return nil, err
-	}
-
-	stagingPath := req.GetStagingTargetPath() // e.g in k8s /var/lib/kubelet/plugins/kubernetes.io/csi/pv/pvc-21967c74-b456-11e9-b93e-005056a45d5f/globalmount
-	stagingPathWithHostPrefix := d.NodeUtils.GetPodPath(stagingPath)
-
-	// check if already mounted
-	isMounted, err := d.isTargetMounted(stagingPathWithHostPrefix, true)
-	if err != nil {
-		logger.Debugf("Existing mount check failed {%v}", err.Error())
-		return nil, err
-	}
-	if isMounted { // idempotent case
-		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
 	err = d.formatAndMount(mpathDevice, stagingPath, fsTypeForMount, existingFormat)
@@ -316,17 +335,32 @@ func (d *NodeService) resolveFsTypeForMount(requestedFsType string, existingForm
 }
 
 func (d *NodeService) formatAndMount(mpathDevice string, stagingPath string, fsTypeForMount string, existingFormat string) error {
-	if existingFormat == "" {
-		d.NodeUtils.FormatDevice(mpathDevice, fsTypeForMount)
-	}
-
 	var mountOptions []string
 	if fsTypeForMount == "xfs" {
 		mountOptions = append(mountOptions, "nouuid")
 	}
 
-	logger.Debugf("Mount the device with fs_type = {%v} (Create filesystem if needed)", fsTypeForMount)
-	return d.Mounter.FormatAndMount(mpathDevice, stagingPath, fsTypeForMount, mountOptions) // Passing without /host because k8s mounter uses mount\mkfs\fsck
+	if existingFormat != "" {
+		logger.Debugf("Mount the device with fs_type = {%v} (existing filesystem)", fsTypeForMount)
+		return d.Mounter.FormatAndMount(mpathDevice, stagingPath, fsTypeForMount, mountOptions) // Passing without /host because k8s mounter uses mount\mkfs\fsck
+	}
+
+	// blkid found nothing. Format only a device that is provably new: every
+	// earlier failure mode (stale size, I/O errors) made a used volume look
+	// blank. Never fall back to mount-utils FormatAndMount here, it runs
+	// mkfs with discard when its own probe finds nothing.
+	blank, err := d.NodeUtils.DeviceIsBlank(mpathDevice)
+	if err != nil {
+		return fmt.Errorf("refusing to format %s: could not verify it is blank: %v", mpathDevice, err)
+	}
+	if !blank {
+		return fmt.Errorf("refusing to format %s: no filesystem was detected but the device holds data", mpathDevice)
+	}
+	if err := d.NodeUtils.FormatDevice(mpathDevice, fsTypeForMount); err != nil {
+		return err
+	}
+	logger.Debugf("Mount the freshly formatted device with fs_type = {%v}", fsTypeForMount)
+	return d.Mounter.Mount(mpathDevice, stagingPath, fsTypeForMount, mountOptions)
 }
 
 func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
@@ -371,6 +405,15 @@ func (d *NodeService) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	if err != nil {
 		switch err.(type) {
 		case *device_connectivity.MultipathDeviceNotFoundForVolumeError:
+			// The map is gone, but its paths may not be: remove them, or
+			// they outlive the LUN mapping and poison its next reuse.
+			removed, rmErr := d.NodeUtils.RemoveScsiDevicesByWwid(volumeUuid)
+			if len(removed) > 0 {
+				logger.Warningf("NodeUnstageVolume: no multipath device for %s, removed leftover SCSI devices %v", volumeUuid, removed)
+			}
+			if rmErr != nil {
+				return nil, status.Errorf(codes.Internal, "could not remove leftover SCSI devices of %s: %v", volumeUuid, rmErr)
+			}
 			return &csi.NodeUnstageVolumeResponse{}, nil
 		default:
 			logger.Errorf("Error while discovering the device : {%v}", err.Error())
