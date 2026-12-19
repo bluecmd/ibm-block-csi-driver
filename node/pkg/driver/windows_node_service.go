@@ -283,24 +283,54 @@ func (d *WindowsNodeService) waitForDisk(volumeUuid string) (*windowsDisk, error
 	}
 }
 
+// nonBlankMarker tags the PowerShell error thrown when a disk or partition
+// that Windows cannot read holds data: it is refused, never formatted.
+const nonBlankMarker = "NONBLANK:"
+
+// psTestBlank defines Test-Blank: true when the 1 MiB of the raw disk at
+// the given offset is all zeros. A short read throws.
+const psTestBlank = "function Test-Blank([int]$disk, [long]$offset) {\n" +
+	"  $fs = [System.IO.File]::Open(\"\\\\.\\PhysicalDrive$disk\", 'Open', 'Read', 'ReadWrite')\n" +
+	"  try {\n" +
+	"    $buf = New-Object byte[] 1048576\n" +
+	"    [void]$fs.Seek($offset, 'Begin')\n" +
+	"    $r = 0\n" +
+	"    while ($r -lt $buf.Length) { $k = $fs.Read($buf, $r, $buf.Length - $r); if ($k -le 0) { break }; $r += $k }\n" +
+	"    if ($r -ne $buf.Length) { throw \"short read on disk $disk at $offset ($r bytes)\" }\n" +
+	"    return (@($buf -ne 0).Count -eq 0)\n" +
+	"  } finally { $fs.Close() }\n" +
+	"}\n"
+
 // prepareDisk brings the disk online and writable, partitions it if it is
 // still RAW and formats its data partition if it has no file system yet.
 // It returns the data partition.
+//
+// Windows reports a disk it cannot read (ext4, LUKS, any Linux volume) as
+// RAW, and a partition holding such data as having no file system. Both
+// look exactly like a new, empty volume, so before Initialize-Disk and
+// before Format-Volume the first MiB is read and must be all zeros, as on
+// a freshly provisioned volume. Otherwise staging fails and the data stays.
 func (d *WindowsNodeService) prepareDisk(disk *windowsDisk, fsType string) (*windowsPartition, error) {
 	if disk.IsBoot || disk.IsSystem {
 		return nil, fmt.Errorf("disk %d (%s) is the host's boot or system disk", disk.Number, disk.UniqueId)
 	}
-	script := fmt.Sprintf(
+	script := psTestBlank + fmt.Sprintf(
 		"$n = %d\n"+
 			"$d = Get-Disk -Number $n\n"+
 			"if ($d.IsBoot -or $d.IsSystem) { throw \"disk $n is the boot or system disk\" }\n"+
 			"if ($d.IsOffline) { Set-Disk -Number $n -IsOffline $false }\n"+
 			"if ($d.IsReadOnly) { Set-Disk -Number $n -IsReadOnly $false }\n"+
-			"if ($d.PartitionStyle -eq 'RAW') { Initialize-Disk -Number $n -PartitionStyle GPT | Out-Null }\n"+
+			"if ($d.PartitionStyle -eq 'RAW') {\n"+
+			"  if (-not (Test-Blank $n 0)) { throw \""+nonBlankMarker+" disk $n has no partition table Windows can read but is not empty (a Linux or other foreign volume?); refusing to initialize it\" }\n"+
+			"  Initialize-Disk -Number $n -PartitionStyle GPT | Out-Null\n"+
+			"}\n"+
 			"$p = Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | Where-Object Type -eq 'Basic' | Select-Object -First 1\n"+
 			"if (-not $p) { $p = New-Partition -DiskNumber $n -UseMaximumSize }\n"+
 			"$v = $p | Get-Volume\n"+
-			"if (-not $v.FileSystem) { $v = $p | Format-Volume -FileSystem %s -Confirm:$false }\n"+
+			"if (-not $v.FileSystem) {\n"+
+			"  if (-not (Test-Blank $n $p.Offset)) { throw \""+nonBlankMarker+" partition $($p.PartitionNumber) on disk $n has no file system Windows can read but is not empty; refusing to format it\" }\n"+
+			"  $v = $p | Format-Volume -FileSystem %s -Confirm:$false\n"+
+			"}\n"+
 			"$p = Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber\n"+
 			"[pscustomobject]@{PartitionNumber=$p.PartitionNumber; FileSystem=[string]$v.FileSystem; AccessPaths=@($p.AccessPaths); DriveLetter=[string]$p.DriveLetter; Size=$p.Size} | ConvertTo-Json -Compress",
 		disk.Number, fsType)
@@ -586,6 +616,10 @@ func (d *WindowsNodeService) NodeStageVolume(ctx context.Context, req *csi.NodeS
 
 	partition, err := d.prepareDisk(disk, fsType)
 	if err != nil {
+		if strings.Contains(err.Error(), nonBlankMarker) {
+			logger.Errorf("Refusing to format volume %s: %v", volumeID, err)
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if !strings.EqualFold(partition.FileSystem, fsType) {

@@ -282,6 +282,21 @@ func TestWindowsNodeStageVolume(t *testing.T) {
 			expRescans: 10,
 		},
 		{
+			// ext4 and other foreign volumes are RAW to Windows: the blank
+			// check in the prepare script throws and nothing is formatted.
+			name:          "non-blank raw disk is refused, not formatted",
+			fsType:        "ntfs",
+			stagingExists: true,
+			responses: []fakeResponse{
+				{contains: "Connect-IscsiTarget", out: ""},
+				{contains: "Update-HostStorageCache", out: ""},
+				{contains: "Get-Disk | Where-Object", out: rawDisk},
+				{contains: "Initialize-Disk", err: errors.New("NONBLANK: disk 3 has no partition table Windows can read but is not empty")},
+			},
+			expCode:    codes.FailedPrecondition,
+			expRescans: 1,
+		},
+		{
 			name:          "disk is the host's system disk",
 			fsType:        "ntfs",
 			stagingExists: true,
@@ -402,8 +417,22 @@ func TestWindowsNodeStageVolume(t *testing.T) {
 				if !strings.Contains(mountScript, "-DiskNumber 3 -PartitionNumber 2 -AccessPath '"+winStagingPath+`\'`) {
 					t.Fatalf("unexpected mount script: %s", mountScript)
 				}
-				if !strings.Contains(ps.last("Initialize-Disk"), "Format-Volume -FileSystem NTFS") {
-					t.Fatalf("prepare script does not format NTFS: %s", ps.last("Initialize-Disk"))
+				prep := ps.last("Initialize-Disk")
+				if !strings.Contains(prep, "Format-Volume -FileSystem NTFS") {
+					t.Fatalf("prepare script does not format NTFS: %s", prep)
+				}
+				// Each destructive step is guarded by a blank check right before it.
+				for _, step := range [][2]string{
+					{"if (-not (Test-Blank $n 0))", "Initialize-Disk -Number $n"},
+					{"if (-not (Test-Blank $n $p.Offset))", "Format-Volume -FileSystem"},
+				} {
+					g, x := strings.Index(prep, step[0]), strings.Index(prep, step[1])
+					if g < 0 || x < 0 || g > x {
+						t.Fatalf("%q must come before %q in: %s", step[0], step[1], prep)
+					}
+				}
+				if !strings.Contains(prep, `[System.IO.File]::Open("\\.\PhysicalDrive$disk"`) {
+					t.Fatalf("blank check does not read the physical drive: %s", prep)
 				}
 				if acl := ps.last("icacls.exe"); !strings.Contains(acl, `$p = '\\?\Volume{39289ba9-4a9f-40fc-8121-35284a3443e0}\'`) ||
 					!strings.Contains(acl, `& icacls.exe $p /grant '*S-1-5-11:(OI)(CI)M'`) ||
